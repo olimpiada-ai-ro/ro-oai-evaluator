@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from typing import Optional, Callable, Dict, Any
 from aio_pika import connect_robust, Message, ExchangeType, DeliveryMode
 from aio_pika.abc import (
@@ -14,6 +15,9 @@ from app.core.logging import get_logger
 
 logger = get_logger("rabbitmq")
 
+#: How long after a proposal the next one may take to arrive.
+NEXT_PROPOSAL_SECONDS = 1.0
+
 
 class RabbitMQService:
     """Service for managing RabbitMQ connections and message handling."""
@@ -25,12 +29,24 @@ class RabbitMQService:
         self.incoming_queue: Optional[AbstractQueue] = None
         self.submissions_queue: Optional[AbstractQueue] = None
         self.problem_proposals_queue: Optional[AbstractQueue] = None
+        self.problem_packages_queue: Optional[AbstractQueue] = None
         self.responses_queue: Optional[AbstractQueue] = None
         self._consumer_task: Optional[asyncio.Task] = None
         self._message_handler: Optional[Callable] = None
+        self._package_handler: Optional[Callable] = None
+        # The proposals' deployment consumes two queues. Whatever they bring, it works on
+        # one thing at a time: a package's solution must never run next to the private
+        # files of a proposal, nor two solutions share the pod's memory.
+        self._work_lock = asyncio.Lock()
+        # Proposals take seconds and somebody waits for them; solutions may take minutes.
+        self._waiting_proposals = 0
+        self._last_proposal = float("-inf")
+        # The request of a solution that waits here and has not begun.
+        self._waiting_package: Optional[Any] = None
         self.config: Optional[RabbitMQConfig] = None
         self._incoming_queue_config = None
         self._response_queue_config = None
+        self._package_response_queue_config = None
 
     async def connect(self) -> None:
         """Establish connection to RabbitMQ."""
@@ -99,6 +115,7 @@ class RabbitMQService:
                 self.submissions_queue = self.incoming_queue
             else:
                 self.problem_proposals_queue = self.incoming_queue
+                await self._declare_package_queues()
 
             # Declaring the response queue here makes startup fail fast if the
             # broker topology is incompatible with the backend consumer.
@@ -131,6 +148,26 @@ class RabbitMQService:
             )
             raise
 
+    async def _declare_package_queues(self) -> None:
+        """The second workload of the proposals' deployment: packages' solutions."""
+        incoming = self.config.queues.problem_packages
+        self._package_response_queue_config = (
+            self.config.queues.problem_package_responses
+        )
+        self.problem_packages_queue = await self.channel.declare_queue(
+            incoming.name, durable=incoming.durable
+        )
+        await self.problem_packages_queue.bind(
+            self.exchange, routing_key=incoming.routing_key
+        )
+        responses = await self.channel.declare_queue(
+            self._package_response_queue_config.name,
+            durable=self._package_response_queue_config.durable,
+        )
+        await responses.bind(
+            self.exchange, routing_key=self._package_response_queue_config.routing_key
+        )
+
     async def disconnect(self) -> None:
         """Close RabbitMQ connection."""
         if self._consumer_task:
@@ -144,18 +181,26 @@ class RabbitMQService:
             await self.connection.close()
             logger.info("Disconnected from RabbitMQ")
 
-    async def publish_response(self, response_data: Dict[str, Any]) -> None:
+    async def publish_package_response(self, response_data: Dict[str, Any]) -> None:
+        """Publish what happened to a package's solution."""
+        await self.publish_response(response_data, self._package_response_queue_config)
+
+    async def publish_response(
+        self, response_data: Dict[str, Any], queue_config=None
+    ) -> None:
         """
         Publish evaluation response to the responses queue.
 
         Args:
             response_data: Response data to publish
+            queue_config: Another queue to publish to than this worker's responses queue
         """
+        queue_config = queue_config or self._response_queue_config
         if not self.config or not self.config.enabled:
             logger.warning("RabbitMQ not enabled, skipping publish")
             return
 
-        if not self.exchange or not self._response_queue_config:
+        if not self.exchange or not queue_config:
             raise RuntimeError(
                 "RabbitMQ is enabled but the response publisher is unavailable"
             )
@@ -170,7 +215,7 @@ class RabbitMQService:
 
             await self.exchange.publish(
                 message,
-                routing_key=self._response_queue_config.routing_key,
+                routing_key=queue_config.routing_key,
                 mandatory=True,
             )
 
@@ -178,7 +223,7 @@ class RabbitMQService:
                 "Published response to RabbitMQ",
                 extra={
                     "queue_mode": settings.RABBITMQ_QUEUE_MODE,
-                    "routing_key": self._response_queue_config.routing_key,
+                    "routing_key": queue_config.routing_key,
                     "response_status": response_data.get("status"),
                     "evaluation_id": response_data.get("evaluation_id"),
                 },
@@ -200,11 +245,10 @@ class RabbitMQService:
             # requeue the idempotent validation request.
             raise
 
-    async def _process_message(self, message) -> None:
-        """Decode one delivery and ACK only after the handler fully succeeds."""
+    async def _decode(self, message) -> Optional[Any]:
+        """The JSON body of a delivery. One that holds nothing is dropped for good."""
         try:
-            body = message.body.decode()
-            data = json.loads(body)
+            data = json.loads(message.body.decode())
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             logger.error(
                 "Failed to decode message JSON",
@@ -213,9 +257,75 @@ class RabbitMQService:
                     "message_size_bytes": len(message.body),
                 },
             )
+            data = None
+        if data is None:
             await message.reject(requeue=False)
+        return data
+
+    async def _process_message(self, message) -> None:
+        """Decode one delivery and ACK only after the handler fully succeeds."""
+        data = await self._decode(message)
+        if data is None:
             return
 
+        if self.problem_packages_queue is None:
+            await self._handle_message(message, data)
+            return
+        self._waiting_proposals += 1
+        try:
+            async with self._work_lock:
+                await self._handle_message(message, data)
+        finally:
+            self._waiting_proposals -= 1
+            self._last_proposal = time.monotonic()
+
+    async def _process_package_message(self, message) -> None:
+        """Run one solution of a problem package, after whatever is already running."""
+        data = await self._decode(message)
+        if data is None:
+            return
+        if not isinstance(data, dict):
+            await message.reject(requeue=False)
+            return
+        # A delivery that only waited here when the connection was lost comes back marked
+        # like one that was cut short.
+        waited = data.get("request_id") == self._waiting_package
+        self._waiting_package = data.get("request_id")
+        try:
+            await self._let_proposals_go_first()
+            self._waiting_package = None
+            try:
+                async with message.process(requeue=True):
+                    await self._package_handler(
+                        data,
+                        redelivered=bool(message.redelivered) and not waited,
+                        publish=self.publish_package_response,
+                    )
+            finally:
+                self._work_lock.release()
+        except Exception as exc:
+            logger.error(
+                "Error processing a package solution; delivery was requeued",
+                extra={"error": str(exc), "error_type": type(exc).__name__},
+                exc_info=True,
+            )
+
+    async def _let_proposals_go_first(self) -> None:
+        """Take the work lock once no proposal wants it.
+
+        The broker sends the next proposal only after the last one was answered, so for a
+        moment after each there seems to be none.
+        """
+
+        while True:
+            await self._work_lock.acquire()
+            quiet = time.monotonic() - self._last_proposal
+            if not self._waiting_proposals and quiet >= NEXT_PROPOSAL_SECONDS:
+                return
+            self._work_lock.release()
+            await asyncio.sleep(NEXT_PROPOSAL_SECONDS)
+
+    async def _handle_message(self, message, data: Any) -> None:
         try:
             # Evaluation failures are converted into durable error responses by
             # the handler. Exceptions reaching this boundary are infrastructure
@@ -248,6 +358,10 @@ class RabbitMQService:
         """
         self._message_handler = handler
 
+    def set_package_handler(self, handler: Callable) -> None:
+        """Set the coroutine that runs the solutions of problem packages."""
+        self._package_handler = handler
+
     async def start_consuming(self) -> None:
         """Start consuming messages from this deployment's isolated queue."""
         if not self.config or not self.config.enabled or not self.incoming_queue:
@@ -269,6 +383,8 @@ class RabbitMQService:
         )
 
         await self.incoming_queue.consume(self._process_message)
+        if self.problem_packages_queue and self._package_handler:
+            await self.problem_packages_queue.consume(self._process_package_message)
 
 
 # Global RabbitMQ service instance

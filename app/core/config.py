@@ -85,6 +85,52 @@ class Settings(BaseSettings):
     MAX_CONCURRENT_REQUESTS: int = Field(
         default=10, ge=1, le=100, description="Maximum concurrent evaluation requests"
     )
+
+    # Executable solutions of problem packages. They run in the problem proposals'
+    # deployment, one at a time and only while no proposal waits, so these bound how long
+    # a proposal that arrives in the middle of one may have to wait.
+    SOLUTION_TIMEOUT_SECONDS: int = Field(
+        default=600,
+        ge=1,
+        le=1200,
+        description="Wall-clock limit for one solution of a problem package",
+    )
+    SOLUTION_MEMORY_LIMIT_MB: int = Field(
+        default=2560,
+        ge=256,
+        le=16_384,
+        description="Memory all processes of one solution may use together",
+    )
+    SOLUTION_DISK_LIMIT_MB: int = Field(
+        default=1024,
+        ge=16,
+        le=8192,
+        description="Disk space one solution may write",
+    )
+    SOLUTION_MAX_FILES: int = Field(
+        default=200_000,
+        ge=1,
+        le=2_000_000,
+        description="Files and directories one solution may create",
+    )
+    SOLUTION_MAX_PROCESSES: int = Field(
+        default=256,
+        ge=16,
+        le=4096,
+        description="Processes and threads the evaluator's user may have while one runs",
+    )
+    SOLUTION_DATASET_MAX_EXTRACTED_MB: int = Field(
+        default=1536,
+        ge=16,
+        le=8192,
+        description="Maximum size of an extracted public dataset",
+    )
+    SOLUTION_DATASET_MAX_FILES: int = Field(
+        default=100_000,
+        ge=1,
+        le=500_000,
+        description="Maximum number of files in a public dataset",
+    )
     RABBITMQ_QUEUE_MODE: Literal["submissions", "problem_proposals"] = Field(
         default="submissions",
         description=(

@@ -10,7 +10,7 @@ part of this repository.
 
 ## Local development
 
-The project requires Python 3.11 and Poetry 1.7.1.
+The project requires Python 3.11 and Poetry 2.5.3.
 
 ```bash
 poetry install --with dev

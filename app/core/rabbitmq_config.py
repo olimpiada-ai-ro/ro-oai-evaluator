@@ -65,6 +65,20 @@ class RabbitMQQueuesConfig(BaseModel):
         ),
         description="Problem proposal validation response queue config",
     )
+    problem_packages: RabbitMQQueueConfig = Field(
+        default_factory=lambda: RabbitMQQueueConfig(
+            name="evaluator.problem-packages",
+            routing_key="evaluator.problem-packages",
+        ),
+        description="Problem package solutions queue config",
+    )
+    problem_package_responses: RabbitMQQueueConfig = Field(
+        default_factory=lambda: RabbitMQQueueConfig(
+            name="evaluator.problem-package-results",
+            routing_key="evaluator.problem-package-results",
+        ),
+        description="Problem package solution results queue config",
+    )
 
 
 class RabbitMQConsumerConfig(BaseModel):
@@ -245,6 +259,8 @@ class ConfigLoader:
                     "responses_queue": rabbitmq_config.queues.responses.name,
                     "problem_proposals_queue": rabbitmq_config.queues.problem_proposals.name,
                     "problem_proposal_responses_queue": rabbitmq_config.queues.problem_proposal_responses.name,
+                    "problem_packages_queue": rabbitmq_config.queues.problem_packages.name,
+                    "problem_package_responses_queue": rabbitmq_config.queues.problem_package_responses.name,
                 },
             )
 

@@ -35,7 +35,7 @@ def _to_int_series(s: pd.Series) -> pd.Series:
     return pd.to_numeric(s, errors="coerce").fillna(0).astype(int)
 
 
-def compute_scores(submission: pd.DataFrame):
+def compute_scores(submission: pd.DataFrame, split_seed: int = 0):
     """
     Main evaluation function that MUST be defined in custom scripts.
     
@@ -46,8 +46,8 @@ def compute_scores(submission: pd.DataFrame):
     Returns:
         tuple: (partial_score, partial_metric, complete_score, complete_metric)
     """
-    # Split deterministically for a 50/50 partial set
-    partial, _ = train_test_split(submission, test_size=0.5, random_state=0)
+    # The partial set: half of the rows, chosen with the problem's secret seed (split_seed)
+    partial, _ = train_test_split(submission, test_size=0.5, random_state=split_seed)
     
     # Convert to integer labels
     y_partial_true = _to_int_series(partial['correct_values']).tolist()

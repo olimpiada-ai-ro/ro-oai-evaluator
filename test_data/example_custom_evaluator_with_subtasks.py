@@ -22,7 +22,7 @@ def custom_score(f1: float) -> int:
         return 0
     return int(round(lerp(f1, 0.7000, 0.95, 10, 50)))
 
-def compute_scores(predictions_df: pd.DataFrame, ground_truth_df: pd.DataFrame):
+def compute_scores(predictions_df: pd.DataFrame, ground_truth_df: pd.DataFrame, split_seed: int = 0):
     """
     Main evaluation function.
     Expects `predictions_df` and `ground_truth_df` to have 'label' columns.
@@ -49,8 +49,10 @@ def compute_scores(predictions_df: pd.DataFrame, ground_truth_df: pd.DataFrame):
     if pred_col != 'output_values' or truth_col != 'correct_values':
         submission = submission.rename(columns={pred_col: 'output_values', truth_col: 'correct_values'})
     
-    # Split deterministically for a 50/50 partial set
-    partial, _ = train_test_split(submission, test_size=0.5, random_state=0)
+    # The partial set: half of the rows, chosen with the problem's secret seed, which the
+    # platform passes as split_seed (0 when you run this yourself). A fixed number here
+    # would let anyone who knows it work out which rows the partial score uses.
+    partial, _ = train_test_split(submission, test_size=0.5, random_state=split_seed)
 
     # Get labels as-is (works for both strings and numbers)
     y_partial_true = partial['correct_values'].tolist()
@@ -68,7 +70,7 @@ def compute_scores(predictions_df: pd.DataFrame, ground_truth_df: pd.DataFrame):
 
     return partial_score, partial_metric, complete_score, complete_metric
 
-def subtask1(predictions_df: pd.DataFrame, ground_truth_df: pd.DataFrame):
+def subtask1(predictions_df: pd.DataFrame, ground_truth_df: pd.DataFrame, split_seed: int = 0):
     """
     Subtask 1: Evaluate only accuracy-based scoring.
     Returns same format as compute_scores.
@@ -91,7 +93,7 @@ def subtask1(predictions_df: pd.DataFrame, ground_truth_df: pd.DataFrame):
     if pred_col != 'output_values' or truth_col != 'correct_values':
         submission = submission.rename(columns={pred_col: 'output_values', truth_col: 'correct_values'})
     
-    partial, _ = train_test_split(submission, test_size=0.5, random_state=0)
+    partial, _ = train_test_split(submission, test_size=0.5, random_state=split_seed)
     
     y_partial_true = partial['correct_values'].tolist()
     y_partial_pred = partial['output_values'].tolist()
@@ -108,7 +110,7 @@ def subtask1(predictions_df: pd.DataFrame, ground_truth_df: pd.DataFrame):
     
     return partial_score, partial_metric, complete_score, complete_metric
 
-def subtask2(predictions_df: pd.DataFrame, ground_truth_df: pd.DataFrame):
+def subtask2(predictions_df: pd.DataFrame, ground_truth_df: pd.DataFrame, split_seed: int = 0):
     """
     Subtask 2: Evaluate with weighted F1 score.
     Returns same format as compute_scores.
@@ -131,7 +133,7 @@ def subtask2(predictions_df: pd.DataFrame, ground_truth_df: pd.DataFrame):
     if pred_col != 'output_values' or truth_col != 'correct_values':
         submission = submission.rename(columns={pred_col: 'output_values', truth_col: 'correct_values'})
     
-    partial, _ = train_test_split(submission, test_size=0.5, random_state=0)
+    partial, _ = train_test_split(submission, test_size=0.5, random_state=split_seed)
     
     y_partial_true = partial['correct_values'].tolist()
     y_partial_pred = partial['output_values'].tolist()
@@ -148,7 +150,7 @@ def subtask2(predictions_df: pd.DataFrame, ground_truth_df: pd.DataFrame):
     
     return partial_score, partial_metric, complete_score, complete_metric
 
-def subtask3(predictions_df: pd.DataFrame, ground_truth_df: pd.DataFrame):
+def subtask3(predictions_df: pd.DataFrame, ground_truth_df: pd.DataFrame, split_seed: int = 0):
     """
     Subtask 3: Evaluate with precision-focused scoring.
     Returns same format as compute_scores.
@@ -171,7 +173,7 @@ def subtask3(predictions_df: pd.DataFrame, ground_truth_df: pd.DataFrame):
     if pred_col != 'output_values' or truth_col != 'correct_values':
         submission = submission.rename(columns={pred_col: 'output_values', truth_col: 'correct_values'})
     
-    partial, _ = train_test_split(submission, test_size=0.5, random_state=0)
+    partial, _ = train_test_split(submission, test_size=0.5, random_state=split_seed)
     
     y_partial_true = partial['correct_values'].tolist()
     y_partial_pred = partial['output_values'].tolist()

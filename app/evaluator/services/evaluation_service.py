@@ -7,20 +7,24 @@ maintainability, testability, and reusability.
 """
 
 import asyncio
+import hashlib
 import os
 import shutil
 import time
 import tempfile
 import zipfile
-from typing import Union, Dict, Any, Optional, List
+from dataclasses import dataclass
+from typing import Union, Dict, Any, Mapping, Optional, List
 from fastapi import status
 from fastapi.responses import JSONResponse
 
 from app.evaluator.schemas.evaluation import (
+    DEFAULT_SPLIT_SEED,
     EvaluationRequest,
     EvaluationResponse,
     ErrorResponse,
     EvaluationMetrics,
+    resolve_split_seed,
 )
 from app.evaluator.providers.builder import DataSourceBuilder
 from app.evaluator.providers.remote_url import RemoteURLSecurityError
@@ -55,6 +59,40 @@ from app.core.output_logger import OutputLogger
 logger = get_logger("evaluation_service")
 
 
+@dataclass(frozen=True)
+class PackageOutput:
+    """What a solution of a problem package wrote, to be scored like a participant's file.
+
+    Where an output or an evaluator is not quite right, a participant gets zero points or a
+    score cut to 0-100. A package must not pass with such a result, so for this one it is
+    a failure.
+    """
+
+    content: bytes
+    #: What the file is called, which evaluators of NumPy formats can see.
+    name: str
+    #: The SHA-256 of the job's files by their address. Other content is not used.
+    checksums: Mapping[str, str]
+
+
+class _CheckedProvider:
+    """Reads only what the sender of a job described."""
+
+    def __init__(self, provider: Any, checksums: Mapping[str, str]):
+        self._provider = provider
+        self._checksums = checksums
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._provider, name)
+
+    async def fetch_dataset(self, path: str) -> bytes:
+        content = await self._provider.fetch_dataset(path)
+        expected = self._checksums.get(path)
+        if expected is not None and hashlib.sha256(content).hexdigest() != expected:
+            raise ValueError("The file does not match its checksum")
+        return content
+
+
 class EvaluationService:
     """
     Service class for handling evaluation operations.
@@ -86,6 +124,7 @@ class EvaluationService:
         request_id: str,
         correlation_id: str,
         start_time: float,
+        package: Optional[PackageOutput] = None,
     ) -> Union[EvaluationResponse, JSONResponse]:
         """
         Perform evaluation of predictions against ground truth.
@@ -95,6 +134,8 @@ class EvaluationService:
             request_id: Unique request identifier
             correlation_id: Request correlation ID for tracking
             start_time: Request start timestamp
+            package: The predictions themselves, when a package's solution produced them
+                here instead of a participant uploading them
 
         Returns:
             EvaluationResponse on success or JSONResponse with ErrorResponse on failure
@@ -111,7 +152,12 @@ class EvaluationService:
         )
 
         # Validate request
-        validation_error = self._validate_request(request, request_id, correlation_id)
+        validation_error = self._validate_request(
+            request,
+            request_id,
+            correlation_id,
+            has_predictions_content=package is not None,
+        )
         if validation_error:
             return validation_error
 
@@ -125,6 +171,8 @@ class EvaluationService:
             )
             if isinstance(provider, JSONResponse):
                 return provider
+            if package is not None:
+                provider = _CheckedProvider(provider, package.checksums)
 
             # Step 2: Get file metadata
             remote_metadata = await self._get_file_metadata(
@@ -141,9 +189,12 @@ class EvaluationService:
                 return dataset_content
 
             # Step 4: Get predictions data
-            predictions_data = await self._get_predictions_data(
-                provider, request, request_id, correlation_id
-            )
+            if package is not None:
+                predictions_data = package.content
+            else:
+                predictions_data = await self._get_predictions_data(
+                    provider, request, request_id, correlation_id
+                )
             if isinstance(predictions_data, JSONResponse):
                 return predictions_data
 
@@ -249,6 +300,7 @@ class EvaluationService:
                 )
                 if isinstance(custom_evaluator, JSONResponse):
                     return custom_evaluator
+                custom_evaluator.strict_results = package is not None
 
                 # Process ZIP submission (extraction + custom evaluation)
                 result = await self._process_zip_submission(
@@ -258,6 +310,7 @@ class EvaluationService:
                     custom_evaluator,
                     request_id,
                     correlation_id,
+                    split_seed=resolve_split_seed(request.split_seed),
                 )
 
                 # Unpack result
@@ -302,9 +355,10 @@ class EvaluationService:
                     )
                     predictions_extraction_path = self._materialize_numpy_tensor_dir(
                         prediction_bytes,
-                        request.predictions_path
-                        or f"predictions.{request.prediction_format}",
-                        f"predictions.{request.prediction_format}",
+                        (package.name if package is not None else None)
+                        or request.predictions_path
+                        or f"predictions.{request.prediction_format.value}",
+                        f"predictions.{request.prediction_format.value}",
                     )
                     parsed_predictions = None
                     logger.info(
@@ -364,6 +418,7 @@ class EvaluationService:
                     )
                     if isinstance(custom_evaluator, JSONResponse):
                         return custom_evaluator
+                    custom_evaluator.strict_results = package is not None
 
                 # Step 7.5: Validate predictions count matches ground truth
                 # Skip global validation if custom evaluator has subtasks (will validate per subtaskID instead)
@@ -392,9 +447,27 @@ class EvaluationService:
                         extra={"request_id": request_id},
                     )
                 elif has_subtasks:
+                    if package is not None and not self._has_subtask_ids(ground_truth):
+                        # The package's fault, not that of the output.
+                        return JSONResponse(
+                            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            content=ErrorResponse(
+                                error="DATASET_PARSING_ERROR",
+                                message=(
+                                    "The ground truth needs a subtaskID column, because "
+                                    "the evaluator has functions for subtasks"
+                                ),
+                                request_id=request_id,
+                                correlation_id=correlation_id,
+                            ).model_dump(),
+                        )
                     # For subtask-based evaluation, validate subtaskID matching
                     validation_stderr = self._validate_subtask_predictions(
-                        parsed_predictions, ground_truth, request_id, correlation_id
+                        parsed_predictions,
+                        ground_truth,
+                        request_id,
+                        correlation_id,
+                        allow_lost_rows=package is None,
                     )
                 elif (
                     custom_evaluator is not None
@@ -431,6 +504,7 @@ class EvaluationService:
                     request_id,
                     correlation_id,
                     predictions_extraction_path=predictions_extraction_path,
+                    split_seed=resolve_split_seed(request.split_seed),
                 )
 
                 # Unpack result - could be (metrics, subtasks_metrics, stdout, stderr) or (JSONResponse, {}, stdout, stderr)
@@ -576,7 +650,11 @@ class EvaluationService:
                     )
 
     def _validate_request(
-        self, request: EvaluationRequest, request_id: str, correlation_id: str
+        self,
+        request: EvaluationRequest,
+        request_id: str,
+        correlation_id: str,
+        has_predictions_content: bool = False,
     ) -> Optional[JSONResponse]:
         """Validate the evaluation request."""
         # AWS credentials validation
@@ -653,7 +731,11 @@ class EvaluationService:
                 )
 
         # Predictions validation
-        if not request.predictions and not request.predictions_path:
+        if (
+            not has_predictions_content
+            and not request.predictions
+            and not request.predictions_path
+        ):
             logger.warning(
                 "Validation failed - missing predictions",
                 extra={"error_category": "validation_error"},
@@ -1090,6 +1172,7 @@ class EvaluationService:
         custom_evaluator: CustomEvaluator,
         request_id: str,
         correlation_id: str,
+        split_seed: int = DEFAULT_SPLIT_SEED,
     ) -> tuple:
         """
         Process ZIP submission through custom evaluator.
@@ -1170,6 +1253,7 @@ class EvaluationService:
                         ground_truth_path=ground_truth_extraction_path,
                         ground_truth=ground_truth,
                         capture_internal_logs=False,
+                        split_seed=split_seed,
                     )
 
                 # Get captured output
@@ -2240,8 +2324,13 @@ class EvaluationService:
         request_id,
         correlation_id,
         predictions_extraction_path=None,
+        split_seed: int = DEFAULT_SPLIT_SEED,
     ):
-        """Perform the actual evaluation."""
+        """Perform the actual evaluation.
+
+        ``split_seed`` chooses the rows of the partial score: the built-in scoring uses it,
+        and so does a custom script whose functions declare a ``split_seed`` parameter.
+        """
         try:
             subtasks_metrics = {}
             stdout = ""
@@ -2272,6 +2361,7 @@ class EvaluationService:
                                 ground_truth_path=ground_truth_extraction_path,
                                 ground_truth=ground_truth,
                                 capture_internal_logs=False,
+                                split_seed=split_seed,
                             )
 
                         # Get captured output from custom script execution
@@ -2295,7 +2385,7 @@ class EvaluationService:
                 else:
                     # Use default evaluation engine - NO stdout/stderr capture
                     metrics = self.evaluation_engine.evaluate(
-                        parsed_predictions, ground_truth
+                        parsed_predictions, ground_truth, split_seed=split_seed
                     )
 
             logger.info(
@@ -2367,12 +2457,19 @@ class EvaluationService:
         except Exception:
             return False
 
+    @staticmethod
+    def _has_subtask_ids(rows: List[Any]) -> bool:
+        import pandas as pd
+
+        return "subtaskID" in pd.DataFrame(rows).columns
+
     def _validate_subtask_predictions(
         self,
         parsed_predictions: List[Any],
         ground_truth: List[Any],
         request_id: str,
         correlation_id: str,
+        allow_lost_rows: bool = True,
     ) -> str:
         """
         Validate predictions against ground truth for subtask-based evaluation.
@@ -2381,7 +2478,8 @@ class EvaluationService:
         - Missing 'subtaskID' column in predictions or ground truth
         - SubtaskIDs in predictions that don't exist in ground truth
 
-        Count mismatches per subtask are logged as warnings but don't block evaluation.
+        Count mismatches per subtask are logged as warnings but don't block evaluation,
+        unless ``allow_lost_rows`` is off.
         Missing subtasks (partial submissions) are allowed and receive zero scores.
 
         Args:
@@ -2487,6 +2585,13 @@ class EvaluationService:
                     ],
                     "request_id": request_id,
                 },
+            )
+
+        if count_mismatches and not allow_lost_rows:
+            return "\n".join(
+                f"Subtask {subtask_id} has {pred_count} predictions, but the ground truth "
+                f"has {truth_count} rows for it."
+                for subtask_id, pred_count, truth_count in count_mismatches
             )
 
         logger.info(
@@ -2648,7 +2753,9 @@ class EvaluationService:
         for key, value in subtasks_metrics.items():
             response_data[key] = value
 
-        return EvaluationResponse(**response_data)
+        response = EvaluationResponse(**response_data)
+        response._shape_rejected = True
+        return response
 
     def _build_success_response(
         self,

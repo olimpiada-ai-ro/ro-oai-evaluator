@@ -147,6 +147,61 @@ assert pd.DataFrame({"value": [1, 2, 3]})["value"].sum() == 6
     assert "pthread_create failed" not in completed.stderr
 
 
+def test_record_only_worker_imports_numpy_and_pandas_without_thread_pools(tmp_path):
+    environment = CustomEvaluator._build_sanitized_environment(tmp_path)
+    command = """
+import os
+import sys
+sys.path.insert(0, sys.argv[1])
+from app.evaluator.engines.custom_evaluator_worker import _configure_table_worker
+
+request = {"mode": "paths", "predictions": [{"id": 1}], "ground_truth": [{"id": 1}]}
+_configure_table_worker(request, {"pandas", "math"})
+os.environ["RO_OAI_CUSTOM_EVALUATOR_IMPORTS"] = "pandas,math"
+from app.evaluator.engines.custom_evaluator import NATIVE_THREAD_ENVIRONMENT
+import numpy as np
+import pandas as pd
+
+assert set(NATIVE_THREAD_ENVIRONMENT.values()) == {"1"}
+assert all(os.environ[k] == "1" for k in NATIVE_THREAD_ENVIRONMENT)
+assert np.dot([1, 2], [2, 1]) == 4
+assert pd.DataFrame(request["predictions"])["id"].sum() == 1
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", command, str(REPOSITORY_ROOT)],
+        env=environment,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "pthread_create failed" not in result.stderr
+    assert NATIVE_THREAD_ENVIRONMENT["OPENBLAS_NUM_THREADS"] == "4"
+
+
+@pytest.mark.parametrize(
+    "fields, modules",
+    [
+        ({"ground_truth_path": "/files"}, set()),
+        ({"extraction_path": "/files"}, set()),
+        ({"predictions": None}, set()),
+        ({"ground_truth": None}, set()),
+        ({}, {"torch"}),
+        ({}, {"safetensors"}),
+        ({}, {"transformers"}),
+    ],
+)
+def test_file_and_model_workers_keep_native_policy(fields, modules, monkeypatch):
+    from app.core import native_threads
+
+    original = native_threads.NATIVE_THREAD_ENVIRONMENT
+    monkeypatch.setattr(native_threads, "NATIVE_THREAD_ENVIRONMENT", original)
+    request = {"predictions": [], "ground_truth": [], **fields}
+    custom_evaluator_worker._configure_table_worker(request, modules)
+    assert native_threads.NATIVE_THREAD_ENVIRONMENT is original
+
+
 def test_torch_receives_explicit_intra_and_interop_limits():
     class FakeTorch:
         intra_threads = None
