@@ -337,7 +337,10 @@ def main() -> int:
         requested_modules = _discover_requested_modules(request["script_content"])
         os.environ["RO_OAI_CUSTOM_EVALUATOR_IMPORTS"] = ",".join(requested_modules)
         try:
-            from app.evaluator.engines.custom_evaluator import CustomEvaluator
+            from app.evaluator.engines.custom_evaluator import (
+                DEFAULT_SPLIT_SEED,
+                CustomEvaluator,
+            )
         finally:
             os.environ.pop("RO_OAI_CUSTOM_EVALUATOR_IMPORTS", None)
         from app.evaluator.engines.sandbox_policy import (
@@ -396,6 +399,7 @@ def main() -> int:
                 request["predictions"],
                 request["ground_truth"],
                 capture_internal_logs=False,
+                split_seed=request.get("split_seed", DEFAULT_SPLIT_SEED),
             )
         elif request["mode"] == "paths":
             result = evaluator._execute_with_paths_in_process(
@@ -404,6 +408,7 @@ def main() -> int:
                 ground_truth_path=request.get("ground_truth_path"),
                 ground_truth=request.get("ground_truth"),
                 capture_internal_logs=False,
+                split_seed=request.get("split_seed", DEFAULT_SPLIT_SEED),
             )
         else:
             raise ValueError(f"Unsupported execution mode: {request['mode']}")

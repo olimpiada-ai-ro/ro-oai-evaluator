@@ -17,10 +17,12 @@ from fastapi import status
 from fastapi.responses import JSONResponse
 
 from app.evaluator.schemas.evaluation import (
+    DEFAULT_SPLIT_SEED,
     EvaluationRequest,
     EvaluationResponse,
     ErrorResponse,
     EvaluationMetrics,
+    resolve_split_seed,
 )
 from app.evaluator.providers.builder import DataSourceBuilder
 from app.evaluator.providers.remote_url import RemoteURLSecurityError
@@ -258,6 +260,7 @@ class EvaluationService:
                     custom_evaluator,
                     request_id,
                     correlation_id,
+                    split_seed=resolve_split_seed(request.split_seed),
                 )
 
                 # Unpack result
@@ -431,6 +434,7 @@ class EvaluationService:
                     request_id,
                     correlation_id,
                     predictions_extraction_path=predictions_extraction_path,
+                    split_seed=resolve_split_seed(request.split_seed),
                 )
 
                 # Unpack result - could be (metrics, subtasks_metrics, stdout, stderr) or (JSONResponse, {}, stdout, stderr)
@@ -1090,6 +1094,7 @@ class EvaluationService:
         custom_evaluator: CustomEvaluator,
         request_id: str,
         correlation_id: str,
+        split_seed: int = DEFAULT_SPLIT_SEED,
     ) -> tuple:
         """
         Process ZIP submission through custom evaluator.
@@ -1170,6 +1175,7 @@ class EvaluationService:
                         ground_truth_path=ground_truth_extraction_path,
                         ground_truth=ground_truth,
                         capture_internal_logs=False,
+                        split_seed=split_seed,
                     )
 
                 # Get captured output
@@ -2240,8 +2246,13 @@ class EvaluationService:
         request_id,
         correlation_id,
         predictions_extraction_path=None,
+        split_seed: int = DEFAULT_SPLIT_SEED,
     ):
-        """Perform the actual evaluation."""
+        """Perform the actual evaluation.
+
+        ``split_seed`` chooses the rows of the partial score: the built-in scoring uses it,
+        and so does a custom script whose functions declare a ``split_seed`` parameter.
+        """
         try:
             subtasks_metrics = {}
             stdout = ""
@@ -2272,6 +2283,7 @@ class EvaluationService:
                                 ground_truth_path=ground_truth_extraction_path,
                                 ground_truth=ground_truth,
                                 capture_internal_logs=False,
+                                split_seed=split_seed,
                             )
 
                         # Get captured output from custom script execution
@@ -2295,7 +2307,7 @@ class EvaluationService:
                 else:
                     # Use default evaluation engine - NO stdout/stderr capture
                     metrics = self.evaluation_engine.evaluate(
-                        parsed_predictions, ground_truth
+                        parsed_predictions, ground_truth, split_seed=split_seed
                     )
 
             logger.info(
