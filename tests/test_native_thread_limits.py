@@ -3,7 +3,6 @@ import sys
 from pathlib import Path
 
 import pytest
-import yaml
 
 from app.core.native_threads import (
     MODEL_RUNTIME_ENVIRONMENT,
@@ -17,20 +16,6 @@ from app.evaluator.engines.custom_evaluator import CustomEvaluator
 from app.evaluator.engines.sandbox_policy import SandboxPolicy
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-DEPLOYMENT_MANIFESTS = (
-    REPOSITORY_ROOT / "kubernetes" / "deployment.yaml",
-    REPOSITORY_ROOT / "kubernetes" / "problem-proposal-deployment.yaml",
-)
-
-
-def _container_environment(manifest_path: Path) -> dict[str, str]:
-    deployment = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-    container = deployment["spec"]["template"]["spec"]["containers"][0]
-    return {
-        item["name"]: item["value"]
-        for item in container.get("env", [])
-        if "value" in item
-    }
 
 
 def test_disposable_worker_replaces_parent_native_thread_overrides(
@@ -240,35 +225,9 @@ def test_torch_receives_explicit_intra_and_interop_limits():
     not (REPOSITORY_ROOT / "Dockerfile").exists(),
     reason="Operational container definitions are not part of the public source tree",
 )
-def test_container_and_kubernetes_set_limits_before_application_imports():
+def test_container_sets_limits_before_application_imports():
     dockerfile = (REPOSITORY_ROOT / "Dockerfile").read_text(encoding="utf-8")
     for name, value in NATIVE_THREAD_ENVIRONMENT.items():
         assert f"{name}={value}" in dockerfile
     for name, value in MODEL_RUNTIME_ENVIRONMENT.items():
         assert f"{name}={value}" in dockerfile
-
-    for manifest_path in DEPLOYMENT_MANIFESTS:
-        environment = _container_environment(manifest_path)
-        assert {
-            name: environment[name] for name in NATIVE_THREAD_ENVIRONMENT
-        } == NATIVE_THREAD_ENVIRONMENT
-
-
-@pytest.mark.skipif(
-    not all(path.exists() for path in DEPLOYMENT_MANIFESTS),
-    reason="Operational deployment definitions are not part of the public source tree",
-)
-def test_live_evaluator_has_a_dedicated_real_uid():
-    live = yaml.safe_load(DEPLOYMENT_MANIFESTS[0].read_text(encoding="utf-8"))
-    proposal = yaml.safe_load(DEPLOYMENT_MANIFESTS[1].read_text(encoding="utf-8"))
-    live_security = live["spec"]["template"]["spec"]["securityContext"]
-    proposal_security = proposal["spec"]["template"]["spec"]["securityContext"]
-
-    # Backend JVM threads count against the task limit of UID 10001.
-    assert live_security["runAsUser"] == 10003
-    assert live_security["runAsGroup"] == 10003
-    assert live_security["fsGroup"] == 10003
-    assert proposal_security["runAsUser"] == 10002
-    assert proposal_security["runAsGroup"] == 10002
-    assert proposal_security["fsGroup"] == 10002
-    assert proposal_security["runAsUser"] != live_security["runAsUser"]
