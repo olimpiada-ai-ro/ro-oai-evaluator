@@ -153,10 +153,10 @@ def test_record_only_worker_imports_numpy_and_pandas_without_thread_pools(tmp_pa
 import os
 import sys
 sys.path.insert(0, sys.argv[1])
-from app.evaluator.engines.custom_evaluator_worker import _configure_table_worker
+from app.evaluator.engines.custom_evaluator_worker import _configure_worker_threads
 
 request = {"mode": "paths", "predictions": [{"id": 1}], "ground_truth": [{"id": 1}]}
-_configure_table_worker(request, {"pandas", "math"})
+_configure_worker_threads({"pandas", "math"})
 os.environ["RO_OAI_CUSTOM_EVALUATOR_IMPORTS"] = "pandas,math"
 from app.evaluator.engines.custom_evaluator import NATIVE_THREAD_ENVIRONMENT
 import numpy as np
@@ -180,25 +180,40 @@ assert pd.DataFrame(request["predictions"])["id"].sum() == 1
     assert NATIVE_THREAD_ENVIRONMENT["OPENBLAS_NUM_THREADS"] == "4"
 
 
-@pytest.mark.parametrize(
-    "fields, modules",
-    [
-        ({"ground_truth_path": "/files"}, set()),
-        ({"extraction_path": "/files"}, set()),
-        ({"predictions": None}, set()),
-        ({"ground_truth": None}, set()),
-        ({}, {"torch"}),
-        ({}, {"safetensors"}),
-        ({}, {"transformers"}),
-    ],
-)
-def test_file_and_model_workers_keep_native_policy(fields, modules, monkeypatch):
+def test_zip_worker_scores_without_extra_native_threads(tmp_path):
+    predictions = tmp_path / "predictions"
+    truth = tmp_path / "truth"
+    predictions.mkdir()
+    truth.mkdir()
+    (predictions / "predictions.json").write_text("[0, 1]", encoding="utf-8")
+
+    evaluator = CustomEvaluator()
+    evaluator.load_script("""
+import json
+import os
+
+def compute_scores(extraction_path, ground_truth_path):
+    with open(os.path.join(extraction_path, "predictions.json")) as f:
+        assert json.load(f) == [0, 1]
+    assert os.getenv("OPENBLAS_NUM_THREADS") == "1"
+    assert os.getenv("NUMEXPR_NUM_THREADS") == "1"
+    return 100.0, 1.0, 100.0, 1.0
+""")
+    scores = evaluator.execute_with_paths(
+        extraction_path=str(predictions), ground_truth_path=str(truth)
+    )
+
+    assert scores["main"].complete_score == 100
+    assert NATIVE_THREAD_ENVIRONMENT["OPENBLAS_NUM_THREADS"] == "4"
+
+
+@pytest.mark.parametrize("module", ["torch", "safetensors", "transformers"])
+def test_model_workers_keep_native_policy(module, monkeypatch):
     from app.core import native_threads
 
     original = native_threads.NATIVE_THREAD_ENVIRONMENT
     monkeypatch.setattr(native_threads, "NATIVE_THREAD_ENVIRONMENT", original)
-    request = {"predictions": [], "ground_truth": [], **fields}
-    custom_evaluator_worker._configure_table_worker(request, modules)
+    custom_evaluator_worker._configure_worker_threads({module})
     assert native_threads.NATIVE_THREAD_ENVIRONMENT is original
 
 
@@ -243,15 +258,16 @@ def test_container_and_kubernetes_set_limits_before_application_imports():
     not all(path.exists() for path in DEPLOYMENT_MANIFESTS),
     reason="Operational deployment definitions are not part of the public source tree",
 )
-def test_proposal_and_live_evaluators_use_distinct_real_uids():
+def test_live_evaluator_has_a_dedicated_real_uid():
     live = yaml.safe_load(DEPLOYMENT_MANIFESTS[0].read_text(encoding="utf-8"))
     proposal = yaml.safe_load(DEPLOYMENT_MANIFESTS[1].read_text(encoding="utf-8"))
     live_security = live["spec"]["template"]["spec"]["securityContext"]
     proposal_security = proposal["spec"]["template"]["spec"]["securityContext"]
 
-    assert live_security["runAsUser"] == 10001
-    assert live_security["runAsGroup"] == 10001
-    assert live_security["fsGroup"] == 10001
+    # Backend JVM threads count against the task limit of UID 10001.
+    assert live_security["runAsUser"] == 10003
+    assert live_security["runAsGroup"] == 10003
+    assert live_security["fsGroup"] == 10003
     assert proposal_security["runAsUser"] == 10002
     assert proposal_security["runAsGroup"] == 10002
     assert proposal_security["fsGroup"] == 10002

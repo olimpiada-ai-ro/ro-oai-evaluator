@@ -19,6 +19,7 @@ _SCMP_ACT_ALLOW = 0x7FFF0000
 _SCMP_ACT_ERRNO = 0x00050000
 _PR_SET_NO_NEW_PRIVS = 38
 _MAX_REAL_UID_TASKS = 128
+_MODEL_MODULES = {"torch", "transformers", "safetensors"}
 _DENIED_NATIVE_ROOTS = {
     "_cffi_backend",
     "_ctypes",
@@ -273,17 +274,9 @@ def _discover_requested_modules(script_content: str) -> set[str]:
     return requested
 
 
-def _configure_table_worker(
-    request: dict[str, Any], requested_modules: set[str]
-) -> None:
-    """Keep record-only scoring from creating a BLAS pool for each CSV."""
-    if (
-        request.get("predictions") is None
-        or request.get("ground_truth") is None
-        or request.get("extraction_path")
-        or request.get("ground_truth_path")
-        or requested_modules.intersection({"torch", "transformers", "safetensors"})
-    ):
+def _configure_worker_threads(requested_modules: set[str]) -> None:
+    """Avoid starting native pools for each non-model scorer, including ZIPs."""
+    if requested_modules.intersection(_MODEL_MODULES):
         return
 
     from app.core import native_threads
@@ -299,8 +292,7 @@ def _configure_table_worker(
 
 def _preload_native_modules(requested_modules: set[str]) -> None:
     """Load explicitly requested native modules before the ctypes guard."""
-    model_modules = {"torch", "transformers", "safetensors"}
-    if requested_modules.intersection(model_modules):
+    if requested_modules.intersection(_MODEL_MODULES):
         from app.core.native_threads import configure_torch_threads
 
         torch = __import__("torch")
@@ -359,7 +351,7 @@ def main() -> int:
             request = json.load(request_file)
 
         requested_modules = _discover_requested_modules(request["script_content"])
-        _configure_table_worker(request, requested_modules)
+        _configure_worker_threads(requested_modules)
         os.environ["RO_OAI_CUSTOM_EVALUATOR_IMPORTS"] = ",".join(requested_modules)
         try:
             from app.evaluator.engines.custom_evaluator import (
