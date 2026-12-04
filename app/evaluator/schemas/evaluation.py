@@ -4,6 +4,20 @@ import uuid
 from enum import Enum
 
 
+#: The seed of the partial split (the rows behind the score shown during a round) when a
+#: request carries none. The backend sends each problem's own secret seed (S-37); 0 is
+#: what every problem used before, so a request without one is scored as before.
+DEFAULT_SPLIT_SEED = 0
+
+#: The largest seed NumPy accepts as a random state.
+MAX_SPLIT_SEED = 2**32 - 1
+
+
+def resolve_split_seed(split_seed: Optional[int]) -> int:
+    """The seed for the partial split: the request's own, or the default when it has none."""
+    return DEFAULT_SPLIT_SEED if split_seed is None else split_seed
+
+
 class DataSourceProvider(str, Enum):
     AWS = "aws"
     REMOTE_URL = "remote_url"
@@ -52,6 +66,15 @@ class EvaluationRequest(BaseModel):
     evaluation_script_path: Optional[str] = Field(
         None,
         description="Optional path to custom evaluation script (S3 URI for AWS, HTTP(S) URL for remote_url)",
+    )
+    split_seed: Optional[int] = Field(
+        None,
+        ge=0,
+        le=MAX_SPLIT_SEED,
+        description=(
+            "The problem's secret seed for the partial split. The built-in scoring uses it, and so "
+            "does a custom script whose functions declare a split_seed parameter. Defaults to 0."
+        ),
     )
 
     @field_validator("datasource_provider")

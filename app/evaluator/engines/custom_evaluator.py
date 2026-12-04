@@ -6,6 +6,7 @@ fetched from S3, with proper sandboxing and error handling.
 """
 
 import ast
+import inspect
 import json
 import logging
 import math
@@ -94,7 +95,11 @@ except ImportError:
 
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.evaluator.schemas.evaluation import EvaluationMetrics
+from app.evaluator.schemas.evaluation import DEFAULT_SPLIT_SEED, EvaluationMetrics
+
+#: The parameter through which a script's functions receive the problem's secret seed
+#: for the partial split (S-37). Functions that do not declare it are called as before.
+SPLIT_SEED_PARAMETER = "split_seed"
 
 logger = get_logger("custom_evaluator")
 
@@ -357,6 +362,7 @@ class CustomEvaluator:
         predictions: List[Dict[str, Any]],
         ground_truth: List[Dict[str, Any]],
         capture_internal_logs: bool = True,
+        split_seed: int = DEFAULT_SPLIT_SEED,
     ) -> Dict[str, Any]:
         """Execute a record-based evaluator in a disposable child process."""
         return self._execute_in_child(
@@ -364,6 +370,7 @@ class CustomEvaluator:
             predictions=predictions,
             ground_truth=ground_truth,
             capture_internal_logs=capture_internal_logs,
+            split_seed=split_seed,
         )
 
     def _execute_in_process(
@@ -371,6 +378,7 @@ class CustomEvaluator:
         predictions: List[Dict[str, Any]],
         ground_truth: List[Dict[str, Any]],
         capture_internal_logs: bool = True,
+        split_seed: int = DEFAULT_SPLIT_SEED,
     ) -> Dict[str, Any]:
         """
         Execute custom evaluation script with predictions and ground truth.
@@ -475,7 +483,11 @@ class CustomEvaluator:
 
             # Execute main compute_scores function with both dataframes
             compute_scores_func = exec_namespace["compute_scores"]
-            result_tuple = compute_scores_func(predictions_df, ground_truth_df)
+            result_tuple = compute_scores_func(
+                predictions_df,
+                ground_truth_df,
+                **self._split_seed_kwargs(compute_scores_func, split_seed),
+            )
 
             # Validate result
             if not isinstance(result_tuple, tuple) or len(result_tuple) != 4:
@@ -589,7 +601,11 @@ class CustomEvaluator:
                                     continue
 
                         subtask_func = exec_namespace[subtask_name]
-                        subtask_result = subtask_func(predictions_df, ground_truth_df)
+                        subtask_result = subtask_func(
+                            predictions_df,
+                            ground_truth_df,
+                            **self._split_seed_kwargs(subtask_func, split_seed),
+                        )
 
                         # Validate subtask result
                         if (
@@ -688,6 +704,7 @@ class CustomEvaluator:
         ground_truth_path: Optional[str] = None,
         ground_truth: Optional[List[Dict[str, Any]]] = None,
         capture_internal_logs: bool = True,
+        split_seed: int = DEFAULT_SPLIT_SEED,
     ) -> Dict[str, Any]:
         """Execute a path-aware evaluator in a disposable child process."""
         return self._execute_in_child(
@@ -697,6 +714,7 @@ class CustomEvaluator:
             ground_truth_path=ground_truth_path,
             ground_truth=ground_truth,
             capture_internal_logs=capture_internal_logs,
+            split_seed=split_seed,
         )
 
     def _execute_with_paths_in_process(
@@ -706,6 +724,7 @@ class CustomEvaluator:
         ground_truth_path: Optional[str] = None,
         ground_truth: Optional[List[Dict[str, Any]]] = None,
         capture_internal_logs: bool = True,
+        split_seed: int = DEFAULT_SPLIT_SEED,
     ) -> Dict[str, Any]:
         """
         Execute custom evaluation script with flexible parameter combinations.
@@ -838,6 +857,7 @@ class CustomEvaluator:
                 predictions_df=predictions_df,
                 ground_truth_path=ground_truth_path,
                 ground_truth_df=ground_truth_df,
+                split_seed=split_seed,
             )
 
             # Validate result
@@ -976,6 +996,7 @@ class CustomEvaluator:
                             predictions_df=predictions_df,
                             ground_truth_path=ground_truth_path,
                             ground_truth_df=ground_truth_df,
+                            split_seed=split_seed,
                         )
 
                         # Validate subtask result
@@ -1074,6 +1095,7 @@ class CustomEvaluator:
         ground_truth_path: Optional[str] = None,
         ground_truth: Optional[List[Dict[str, Any]]] = None,
         capture_internal_logs: bool,
+        split_seed: int = DEFAULT_SPLIT_SEED,
     ) -> Dict[str, Any]:
         """Run participant code outside the long-lived evaluator process.
 
@@ -1094,6 +1116,7 @@ class CustomEvaluator:
             "predictions": predictions,
             "ground_truth_path": ground_truth_path,
             "ground_truth": ground_truth,
+            "split_seed": split_seed,
         }
 
         project_root = Path(__file__).resolve().parents[3]
@@ -1316,6 +1339,22 @@ class CustomEvaluator:
                 return f"was killed by signal {-return_code}"
         return f"exited with code {return_code}"
 
+    @staticmethod
+    def _split_seed_kwargs(func: Any, split_seed: int) -> Dict[str, int]:
+        """``split_seed=`` for a script function that declares that parameter, else nothing.
+
+        The seed chooses the rows of the partial score, the one shown during a round, and
+        each problem has its own secret one (S-37). Scripts written before it keep their
+        own split and are called exactly as before.
+        """
+        try:
+            parameters = inspect.signature(func).parameters
+        except (TypeError, ValueError):
+            return {}
+        if SPLIT_SEED_PARAMETER in parameters:
+            return {SPLIT_SEED_PARAMETER: split_seed}
+        return {}
+
     def _call_with_signature_detection(
         self,
         func: callable,
@@ -1323,6 +1362,7 @@ class CustomEvaluator:
         predictions_df: Optional[pd.DataFrame] = None,
         ground_truth_path: Optional[str] = None,
         ground_truth_df: Optional[pd.DataFrame] = None,
+        split_seed: int = DEFAULT_SPLIT_SEED,
     ) -> tuple:
         """
         Call a function with automatic signature detection.
@@ -1418,6 +1458,8 @@ class CustomEvaluator:
                         raise CustomEvaluationError(
                             f"Function {func.__name__} parameter '{second_param}' doesn't match expected names"
                         )
+
+            kwargs.update(self._split_seed_kwargs(func, split_seed))
 
             # Call function with detected parameters
             return func(**kwargs)

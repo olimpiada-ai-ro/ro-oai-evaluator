@@ -10,7 +10,7 @@ from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 from sklearn.metrics import confusion_matrix, classification_report
 import logging
 
-from app.evaluator.schemas.evaluation import EvaluationMetrics
+from app.evaluator.schemas.evaluation import DEFAULT_SPLIT_SEED, EvaluationMetrics
 from pydantic import BaseModel
 from typing import Optional
 
@@ -61,13 +61,20 @@ class EvaluationEngine:
     def __init__(self):
         self.logger = logger
     
-    def evaluate(self, predictions: List[Any], ground_truth: List[Any]) -> EvaluationMetrics:
+    def evaluate(
+        self,
+        predictions: List[Any],
+        ground_truth: List[Any],
+        split_seed: int = DEFAULT_SPLIT_SEED,
+    ) -> EvaluationMetrics:
         """
         Evaluate predictions against ground truth data (basic metrics only).
         
         Args:
             predictions: List of prediction values
             ground_truth: List of ground truth values
+            split_seed: Seed choosing the rows of the partial score; each problem has its
+                own secret one (S-37)
             
         Returns:
             EvaluationMetrics: Basic computed evaluation metrics with partial/complete scores
@@ -75,18 +82,21 @@ class EvaluationEngine:
         Raises:
             DataCompatibilityError: If data is incompatible or cannot be aligned
         """
-        detailed_results = self.evaluate_detailed(predictions, ground_truth)
+        detailed_results = self.evaluate_detailed(predictions, ground_truth, split_seed=split_seed)
         metrics = detailed_results.metrics
         
         # Add partial and complete evaluation scores
-        metrics_with_scores = self._add_partial_complete_scores(metrics, predictions, ground_truth)
+        metrics_with_scores = self._add_partial_complete_scores(
+            metrics, predictions, ground_truth, split_seed=split_seed
+        )
         return metrics_with_scores
     
     def _add_partial_complete_scores(
         self, 
         metrics: EvaluationMetrics, 
         predictions: List[Any], 
-        ground_truth: List[Any]
+        ground_truth: List[Any],
+        split_seed: int = DEFAULT_SPLIT_SEED,
     ) -> EvaluationMetrics:
         """
         Add partial and complete evaluation scores to metrics.
@@ -120,7 +130,7 @@ class EvaluationEngine:
                 partial_df, _ = model_selection.train_test_split(
                     df, 
                     test_size=0.5, 
-                    random_state=0
+                    random_state=split_seed
                 )
                 
                 # Evaluate partial data
@@ -148,7 +158,9 @@ class EvaluationEngine:
                         )
                     )
                 else:
-                    partial_metrics = self._compute_regression_metrics(aligned_partial_pred, aligned_partial_truth)
+                    partial_metrics = self._compute_regression_metrics(
+                        aligned_partial_pred, aligned_partial_truth, split_seed=split_seed
+                    )
                     partial_metric = partial_metrics.f1_score
             else:
                 # If only one sample, use complete metrics
@@ -215,7 +227,12 @@ class EvaluationEngine:
         else:
             return float(lerp(f1, 0.7000, 0.95, 10, 50))
     
-    def evaluate_detailed(self, predictions: List[Any], ground_truth: List[Any]) -> DetailedEvaluationResults:
+    def evaluate_detailed(
+        self,
+        predictions: List[Any],
+        ground_truth: List[Any],
+        split_seed: int = DEFAULT_SPLIT_SEED,
+    ) -> DetailedEvaluationResults:
         """
         Evaluate predictions against ground truth data with detailed results.
         
@@ -238,9 +255,13 @@ class EvaluationEngine:
             
             # Compute detailed metrics based on task type
             if task_type == "classification":
-                return self._compute_detailed_classification_results(aligned_predictions, aligned_ground_truth)
+                return self._compute_detailed_classification_results(
+                    aligned_predictions, aligned_ground_truth, split_seed=split_seed
+                )
             else:
-                return self._compute_detailed_regression_results(aligned_predictions, aligned_ground_truth)
+                return self._compute_detailed_regression_results(
+                    aligned_predictions, aligned_ground_truth, split_seed=split_seed
+                )
                 
         except Exception as e:
             self.logger.error(f"Evaluation failed: {str(e)}")
@@ -591,7 +612,12 @@ class EvaluationEngine:
         self.logger.info("Detected regression task")
         return "regression"
     
-    def _compute_classification_metrics(self, predictions: np.ndarray, ground_truth: np.ndarray) -> EvaluationMetrics:
+    def _compute_classification_metrics(
+        self,
+        predictions: np.ndarray,
+        ground_truth: np.ndarray,
+        split_seed: int = DEFAULT_SPLIT_SEED,
+    ) -> EvaluationMetrics:
         """
         Compute classification metrics with partial/complete evaluation.
         
@@ -666,7 +692,7 @@ class EvaluationEngine:
                     partial_df, _ = model_selection.train_test_split(
                         df, 
                         test_size=0.5, 
-                        random_state=0
+                        random_state=split_seed
                     )
                     
                     # Compute F1 on partial data
@@ -729,7 +755,12 @@ class EvaluationEngine:
             }
         return {"average": "macro"}
     
-    def _compute_detailed_classification_results(self, predictions: np.ndarray, ground_truth: np.ndarray) -> DetailedEvaluationResults:
+    def _compute_detailed_classification_results(
+        self,
+        predictions: np.ndarray,
+        ground_truth: np.ndarray,
+        split_seed: int = DEFAULT_SPLIT_SEED,
+    ) -> DetailedEvaluationResults:
         """
         Compute detailed classification results with summary statistics.
         
@@ -742,7 +773,9 @@ class EvaluationEngine:
         """
         try:
             # Get basic metrics first
-            basic_metrics = self._compute_classification_metrics(predictions, ground_truth)
+            basic_metrics = self._compute_classification_metrics(
+                predictions, ground_truth, split_seed=split_seed
+            )
             
             # Convert string labels to numeric if needed
             if ground_truth.dtype.kind in ['U', 'S', 'O'] or predictions.dtype.kind in ['U', 'S', 'O']:
@@ -829,7 +862,12 @@ class EvaluationEngine:
         except Exception as e:
             raise DataCompatibilityError(f"Failed to compute detailed classification results: {str(e)}")
     
-    def _compute_regression_metrics(self, predictions: np.ndarray, ground_truth: np.ndarray) -> EvaluationMetrics:
+    def _compute_regression_metrics(
+        self,
+        predictions: np.ndarray,
+        ground_truth: np.ndarray,
+        split_seed: int = DEFAULT_SPLIT_SEED,
+    ) -> EvaluationMetrics:
         """
         Compute regression metrics with partial/complete evaluation.
         
@@ -891,7 +929,7 @@ class EvaluationEngine:
                     partial_df, _ = model_selection.train_test_split(
                         df, 
                         test_size=0.5, 
-                        random_state=0
+                        random_state=split_seed
                     )
                     
                     # Compute metrics on partial data
@@ -932,7 +970,12 @@ class EvaluationEngine:
         except Exception as e:
             raise DataCompatibilityError(f"Failed to compute regression metrics: {str(e)}")
     
-    def _compute_detailed_regression_results(self, predictions: np.ndarray, ground_truth: np.ndarray) -> DetailedEvaluationResults:
+    def _compute_detailed_regression_results(
+        self,
+        predictions: np.ndarray,
+        ground_truth: np.ndarray,
+        split_seed: int = DEFAULT_SPLIT_SEED,
+    ) -> DetailedEvaluationResults:
         """
         Compute detailed regression results with summary statistics.
         
@@ -945,7 +988,9 @@ class EvaluationEngine:
         """
         try:
             # Get basic metrics first
-            basic_metrics = self._compute_regression_metrics(predictions, ground_truth)
+            basic_metrics = self._compute_regression_metrics(
+                predictions, ground_truth, split_seed=split_seed
+            )
             
             # Convert to float for regression
             pred_float = predictions.astype(float)
