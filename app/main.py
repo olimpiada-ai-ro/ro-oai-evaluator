@@ -11,6 +11,7 @@ from app.evaluator.cache.manager import CacheManager
 from app.core.rabbitmq_config import get_rabbitmq_config
 from app.messaging.rabbitmq import rabbitmq_service
 from app.messaging.handler import handle_submission_message
+from app.evaluator.solutions.service import handle_package_solution
 
 # Initialize logging
 setup_logging()
@@ -46,6 +47,7 @@ async def lifespan(app: FastAPI):
         if rabbitmq_config.enabled:
             await rabbitmq_service.connect()
             rabbitmq_service.set_message_handler(handle_submission_message)
+            rabbitmq_service.set_package_handler(handle_package_solution)
             await rabbitmq_service.start_consuming()
             logger.info("RabbitMQ service initialized and consuming messages")
         else:

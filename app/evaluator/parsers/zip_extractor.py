@@ -99,6 +99,8 @@ class ZipExtractor:
     MAX_PATH_LENGTH: int = settings.ZIP_MAX_PATH_LENGTH
     MAX_PATH_DEPTH: int = settings.ZIP_MAX_PATH_DEPTH
     EXTRACTION_TIMEOUT_SECONDS: int = settings.ZIP_EXTRACTION_TIMEOUT_SECONDS
+    #: Only for archives no script of a participant ever opens, such as public datasets.
+    ANY_EXTENSION: bool = False
     ALLOWED_EXTENSIONS: Set[str] = {
         # Text and data files
         ".txt",
@@ -223,7 +225,9 @@ class ZipExtractor:
 
         try:
             # Create a temporary file to write ZIP data
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".zip") as temp_zip:
+            with tempfile.NamedTemporaryFile(
+                delete=False, suffix=".zip", dir=self.temp_dir
+            ) as temp_zip:
                 temp_zip.write(zip_data)
                 temp_zip_path = temp_zip.name
 
@@ -525,7 +529,11 @@ class ZipExtractor:
             # Check file extension (only for actual files, not directories)
             if not filename.endswith("/"):
                 file_ext = os.path.splitext(filename)[1].lower()
-                if file_ext and file_ext not in self.ALLOWED_EXTENSIONS:
+                if (
+                    file_ext
+                    and not self.ANY_EXTENSION
+                    and file_ext not in self.ALLOWED_EXTENSIONS
+                ):
                     logger.error(
                         "Security violation: disallowed file extension",
                         extra={

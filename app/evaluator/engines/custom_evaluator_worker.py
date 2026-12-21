@@ -273,6 +273,30 @@ def _discover_requested_modules(script_content: str) -> set[str]:
     return requested
 
 
+def _configure_table_worker(
+    request: dict[str, Any], requested_modules: set[str]
+) -> None:
+    """Keep record-only scoring from creating a BLAS pool for each CSV."""
+    if (
+        request.get("predictions") is None
+        or request.get("ground_truth") is None
+        or request.get("extraction_path")
+        or request.get("ground_truth_path")
+        or requested_modules.intersection({"torch", "transformers", "safetensors"})
+    ):
+        return
+
+    from app.core import native_threads
+
+    # This process handles one submission. Select its policy before NumPy loads.
+    # The evaluator reapplies the same mapping at import, and nested workers
+    # inherit it. The parent process retains its normal parallelism.
+    native_threads.NATIVE_THREAD_ENVIRONMENT = dict.fromkeys(
+        native_threads.NATIVE_THREAD_ENVIRONMENT, "1"
+    )
+    native_threads.apply_native_thread_environment()
+
+
 def _preload_native_modules(requested_modules: set[str]) -> None:
     """Load explicitly requested native modules before the ctypes guard."""
     model_modules = {"torch", "transformers", "safetensors"}
@@ -335,9 +359,13 @@ def main() -> int:
             request = json.load(request_file)
 
         requested_modules = _discover_requested_modules(request["script_content"])
+        _configure_table_worker(request, requested_modules)
         os.environ["RO_OAI_CUSTOM_EVALUATOR_IMPORTS"] = ",".join(requested_modules)
         try:
-            from app.evaluator.engines.custom_evaluator import CustomEvaluator
+            from app.evaluator.engines.custom_evaluator import (
+                DEFAULT_SPLIT_SEED,
+                CustomEvaluator,
+            )
         finally:
             os.environ.pop("RO_OAI_CUSTOM_EVALUATOR_IMPORTS", None)
         from app.evaluator.engines.sandbox_policy import (
@@ -350,6 +378,7 @@ def main() -> int:
             memory_limit_mb=memory_limit_mb,
         )
         evaluator.load_script(request["script_content"])
+        evaluator.strict_results = bool(request.get("strict_results", False))
         _preload_native_modules(requested_modules)
         _install_linux_syscall_filter()
         _purge_native_escape_modules()
@@ -396,6 +425,7 @@ def main() -> int:
                 request["predictions"],
                 request["ground_truth"],
                 capture_internal_logs=False,
+                split_seed=request.get("split_seed", DEFAULT_SPLIT_SEED),
             )
         elif request["mode"] == "paths":
             result = evaluator._execute_with_paths_in_process(
@@ -404,6 +434,7 @@ def main() -> int:
                 ground_truth_path=request.get("ground_truth_path"),
                 ground_truth=request.get("ground_truth"),
                 capture_internal_logs=False,
+                split_seed=request.get("split_seed", DEFAULT_SPLIT_SEED),
             )
         else:
             raise ValueError(f"Unsupported execution mode: {request['mode']}")

@@ -6,6 +6,7 @@ fetched from S3, with proper sandboxing and error handling.
 """
 
 import ast
+import inspect
 import json
 import logging
 import math
@@ -94,7 +95,11 @@ except ImportError:
 
 from app.core.config import settings
 from app.core.logging import get_logger
-from app.evaluator.schemas.evaluation import EvaluationMetrics
+from app.evaluator.schemas.evaluation import DEFAULT_SPLIT_SEED, EvaluationMetrics
+
+#: The parameter through which a script's functions receive the problem's secret seed
+#: for the partial split (S-37). Functions that do not declare it are called as before.
+SPLIT_SEED_PARAMETER = "split_seed"
 
 logger = get_logger("custom_evaluator")
 
@@ -132,6 +137,10 @@ class _BoundedPipeReader(threading.Thread):
             marker_space = max(0, self._max_bytes - len(_OUTPUT_TRUNCATION_MARKER))
             content = content[:marker_space] + _OUTPUT_TRUNCATION_MARKER
         return content.decode("utf-8", errors="replace")
+
+
+#: How far a score may end outside 0-100 from adding up its parts.
+_ROUNDING = 1e-6
 
 
 class CustomEvaluationError(Exception):
@@ -282,6 +291,10 @@ class CustomEvaluator:
         self._syntax_tree: Optional[ast.Module] = None
         self._subtask_function_names: List[str] = []
         self._subtask_id_routing = True
+        # Set when a problem package is validated. Scoring a participant clamps scores to
+        # 0-100 and leaves out a subtask whose function breaks; a package must not pass
+        # with an evaluator that does either.
+        self.strict_results = False
         self.timeout_seconds = (
             float(timeout_seconds)
             if timeout_seconds is not None
@@ -357,6 +370,7 @@ class CustomEvaluator:
         predictions: List[Dict[str, Any]],
         ground_truth: List[Dict[str, Any]],
         capture_internal_logs: bool = True,
+        split_seed: int = DEFAULT_SPLIT_SEED,
     ) -> Dict[str, Any]:
         """Execute a record-based evaluator in a disposable child process."""
         return self._execute_in_child(
@@ -364,6 +378,7 @@ class CustomEvaluator:
             predictions=predictions,
             ground_truth=ground_truth,
             capture_internal_logs=capture_internal_logs,
+            split_seed=split_seed,
         )
 
     def _execute_in_process(
@@ -371,6 +386,7 @@ class CustomEvaluator:
         predictions: List[Dict[str, Any]],
         ground_truth: List[Dict[str, Any]],
         capture_internal_logs: bool = True,
+        split_seed: int = DEFAULT_SPLIT_SEED,
     ) -> Dict[str, Any]:
         """
         Execute custom evaluation script with predictions and ground truth.
@@ -475,7 +491,11 @@ class CustomEvaluator:
 
             # Execute main compute_scores function with both dataframes
             compute_scores_func = exec_namespace["compute_scores"]
-            result_tuple = compute_scores_func(predictions_df, ground_truth_df)
+            result_tuple = compute_scores_func(
+                predictions_df,
+                ground_truth_df,
+                **self._split_seed_kwargs(compute_scores_func, split_seed),
+            )
 
             # Validate result
             if not isinstance(result_tuple, tuple) or len(result_tuple) != 4:
@@ -589,13 +609,21 @@ class CustomEvaluator:
                                     continue
 
                         subtask_func = exec_namespace[subtask_name]
-                        subtask_result = subtask_func(predictions_df, ground_truth_df)
+                        subtask_result = subtask_func(
+                            predictions_df,
+                            ground_truth_df,
+                            **self._split_seed_kwargs(subtask_func, split_seed),
+                        )
 
                         # Validate subtask result
                         if (
                             not isinstance(subtask_result, tuple)
                             or len(subtask_result) != 4
                         ):
+                            if self.strict_results:
+                                raise CustomEvaluationError(
+                                    f"{subtask_name} must return a tuple of 4 values"
+                                )
                             logger.warning(
                                 f"Subtask {subtask_name} returned invalid result format, skipping. "
                                 f"Expected tuple of 4 values, got: {type(subtask_result).__name__}"
@@ -629,6 +657,10 @@ class CustomEvaluator:
                             )
 
                     except Exception as e:
+                        if self.strict_results:
+                            raise CustomEvaluationError(
+                                f"{subtask_name} failed: {e}"
+                            ) from e
                         logger.error(
                             f"Failed to execute subtask {subtask_name}: {str(e)}",
                             exc_info=True,
@@ -688,6 +720,7 @@ class CustomEvaluator:
         ground_truth_path: Optional[str] = None,
         ground_truth: Optional[List[Dict[str, Any]]] = None,
         capture_internal_logs: bool = True,
+        split_seed: int = DEFAULT_SPLIT_SEED,
     ) -> Dict[str, Any]:
         """Execute a path-aware evaluator in a disposable child process."""
         return self._execute_in_child(
@@ -697,6 +730,7 @@ class CustomEvaluator:
             ground_truth_path=ground_truth_path,
             ground_truth=ground_truth,
             capture_internal_logs=capture_internal_logs,
+            split_seed=split_seed,
         )
 
     def _execute_with_paths_in_process(
@@ -706,6 +740,7 @@ class CustomEvaluator:
         ground_truth_path: Optional[str] = None,
         ground_truth: Optional[List[Dict[str, Any]]] = None,
         capture_internal_logs: bool = True,
+        split_seed: int = DEFAULT_SPLIT_SEED,
     ) -> Dict[str, Any]:
         """
         Execute custom evaluation script with flexible parameter combinations.
@@ -838,6 +873,7 @@ class CustomEvaluator:
                 predictions_df=predictions_df,
                 ground_truth_path=ground_truth_path,
                 ground_truth_df=ground_truth_df,
+                split_seed=split_seed,
             )
 
             # Validate result
@@ -976,6 +1012,7 @@ class CustomEvaluator:
                             predictions_df=predictions_df,
                             ground_truth_path=ground_truth_path,
                             ground_truth_df=ground_truth_df,
+                            split_seed=split_seed,
                         )
 
                         # Validate subtask result
@@ -983,6 +1020,10 @@ class CustomEvaluator:
                             not isinstance(subtask_result, tuple)
                             or len(subtask_result) != 4
                         ):
+                            if self.strict_results:
+                                raise CustomEvaluationError(
+                                    f"{subtask_name} must return a tuple of 4 values"
+                                )
                             logger.warning(
                                 f"Subtask {subtask_name} returned invalid result format, skipping. "
                                 f"Expected tuple of 4 values, got: {type(subtask_result).__name__}"
@@ -1015,6 +1056,10 @@ class CustomEvaluator:
                             )
 
                     except Exception as e:
+                        if self.strict_results:
+                            raise CustomEvaluationError(
+                                f"{subtask_name} failed: {e}"
+                            ) from e
                         logger.error(
                             f"Failed to execute subtask {subtask_name}: {str(e)}",
                             exc_info=True,
@@ -1074,6 +1119,7 @@ class CustomEvaluator:
         ground_truth_path: Optional[str] = None,
         ground_truth: Optional[List[Dict[str, Any]]] = None,
         capture_internal_logs: bool,
+        split_seed: int = DEFAULT_SPLIT_SEED,
     ) -> Dict[str, Any]:
         """Run participant code outside the long-lived evaluator process.
 
@@ -1094,6 +1140,8 @@ class CustomEvaluator:
             "predictions": predictions,
             "ground_truth_path": ground_truth_path,
             "ground_truth": ground_truth,
+            "split_seed": split_seed,
+            "strict_results": self.strict_results,
         }
 
         project_root = Path(__file__).resolve().parents[3]
@@ -1316,6 +1364,22 @@ class CustomEvaluator:
                 return f"was killed by signal {-return_code}"
         return f"exited with code {return_code}"
 
+    @staticmethod
+    def _split_seed_kwargs(func: Any, split_seed: int) -> Dict[str, int]:
+        """``split_seed=`` for a script function that declares that parameter, else nothing.
+
+        The seed chooses the rows of the partial score, the one shown during a round, and
+        each problem has its own secret one (S-37). Scripts written before it keep their
+        own split and are called exactly as before.
+        """
+        try:
+            parameters = inspect.signature(func).parameters
+        except (TypeError, ValueError):
+            return {}
+        if SPLIT_SEED_PARAMETER in parameters:
+            return {SPLIT_SEED_PARAMETER: split_seed}
+        return {}
+
     def _call_with_signature_detection(
         self,
         func: callable,
@@ -1323,6 +1387,7 @@ class CustomEvaluator:
         predictions_df: Optional[pd.DataFrame] = None,
         ground_truth_path: Optional[str] = None,
         ground_truth_df: Optional[pd.DataFrame] = None,
+        split_seed: int = DEFAULT_SPLIT_SEED,
     ) -> tuple:
         """
         Call a function with automatic signature detection.
@@ -1418,6 +1483,8 @@ class CustomEvaluator:
                         raise CustomEvaluationError(
                             f"Function {func.__name__} parameter '{second_param}' doesn't match expected names"
                         )
+
+            kwargs.update(self._split_seed_kwargs(func, split_seed))
 
             # Call function with detected parameters
             return func(**kwargs)
@@ -1670,6 +1737,14 @@ class CustomEvaluator:
                 raise CustomEvaluationError(f"{name} must be a real finite number")
             if "metric" in name and normalized < 0:
                 raise CustomEvaluationError(f"{name} must be non-negative")
+            if (
+                self.strict_results
+                and "score" in name
+                and not -_ROUNDING <= normalized <= 100.0 + _ROUNDING
+            ):
+                raise CustomEvaluationError(
+                    f"{name} must be between 0 and 100, got {normalized!r}"
+                )
             normalized_values[name] = normalized
 
         # Clamp scores to valid range [0, 100].
